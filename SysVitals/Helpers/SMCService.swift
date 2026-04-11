@@ -37,7 +37,7 @@ final class SMCService {
     }
 
     private struct KeyInfo {
-        var dataSize: IOByteCount = 0  // UInt on 64-bit
+        var dataSize: UInt32 = 0
         var dataType: UInt32 = 0
         var dataAttributes: UInt8 = 0
     }
@@ -69,6 +69,9 @@ final class SMCService {
 
     /// Returns nil if SMC cannot be opened (e.g. sandbox restriction).
     init?() {
+        // Check if app is sandboxed — IOServiceOpen will terminate a sandboxed process
+        guard !Self.isSandboxed else { return nil }
+
         let service = IOServiceGetMatchingService(
             kIOMainPortDefault,
             IOServiceMatching("AppleSMC")
@@ -80,6 +83,11 @@ final class SMCService {
         guard result == kIOReturnSuccess else { return nil }
     }
 
+    private static var isSandboxed: Bool {
+        let env = ProcessInfo.processInfo.environment
+        return env["APP_SANDBOX_CONTAINER_ID"] != nil
+    }
+
     deinit {
         if connection != 0 {
             IOServiceClose(connection)
@@ -88,6 +96,54 @@ final class SMCService {
 
     // MARK: - Public API
 
+    /// Returns all SMC key names that start with the given prefix.
+    func allKeys(prefix: String = "") -> [String] {
+        // Read "#KEY" to get the total key count
+        guard let info = getKeyInfo(key: "#KEY"),
+              let bytes = readBytes(key: "#KEY", dataSize: UInt32(info.dataSize)),
+              bytes.count >= 4 else { return [] }
+
+        let count = Int(UInt32(bytes[0]) << 24 | UInt32(bytes[1]) << 16
+                      | UInt32(bytes[2]) << 8  | UInt32(bytes[3]))
+
+        var keys: [String] = []
+        for i in 0..<count {
+            var input = SMCKeyData()
+            var output = SMCKeyData()
+            input.data8 = 8  // kSMCGetKeyFromIndex
+            input.data32 = UInt32(i)
+
+            guard call(input: &input, output: &output) else { continue }
+
+            let keyChars = [
+                UInt8((output.key >> 24) & 0xFF),
+                UInt8((output.key >> 16) & 0xFF),
+                UInt8((output.key >> 8) & 0xFF),
+                UInt8(output.key & 0xFF)
+            ]
+            if let keyStr = String(bytes: keyChars, encoding: .ascii) {
+                if prefix.isEmpty || keyStr.hasPrefix(prefix) {
+                    keys.append(keyStr)
+                }
+            }
+        }
+        return keys
+    }
+
+    /// Returns raw debug info for a key: data type string, size, and raw bytes.
+    func debugKey(key: String) -> (type: String, size: UInt32, bytes: [UInt8])? {
+        guard let info = getKeyInfo(key: key) else { return nil }
+        guard let bytes = readBytes(key: key, dataSize: info.dataSize) else { return nil }
+
+        let typeStr = String(bytes: [
+            UInt8((info.dataType >> 24) & 0xFF),
+            UInt8((info.dataType >> 16) & 0xFF),
+            UInt8((info.dataType >> 8) & 0xFF),
+            UInt8(info.dataType & 0xFF)
+        ], encoding: .ascii) ?? "????"
+        return (type: typeStr, size: info.dataSize, bytes: bytes)
+    }
+
     /// Reads a temperature value for the given SMC key (e.g. "TC0P").
     func readTemperature(key: String) -> Double? {
         guard let info = getKeyInfo(key: key) else { return nil }
@@ -95,9 +151,21 @@ final class SMCService {
         return decodeTemperature(bytes: bytes, dataType: info.dataType)
     }
 
+    /// Reads temperature by directly requesting 4 bytes as a float, bypassing key type
+    /// discovery. Used for SMC keys where getKeyInfo returns dataType = 0 (e.g. restricted
+    /// battery sensors on Apple Silicon that still return valid float data when read directly).
+    func readTemperatureForced(key: String) -> Double? {
+        guard let bytes = readBytes(key: key, dataSize: 4), bytes.count == 4 else { return nil }
+        let bitsLE = UInt32(bytes[0]) | UInt32(bytes[1]) << 8
+                   | UInt32(bytes[2]) << 16 | UInt32(bytes[3]) << 24
+        let temp = Double(Float(bitPattern: bitsLE))
+        guard temp > 0 && temp < 150 else { return nil }
+        return temp
+    }
+
     // MARK: - SMC Communication
 
-    private func getKeyInfo(key: String) -> (dataSize: IOByteCount, dataType: UInt32)? {
+    private func getKeyInfo(key: String) -> (dataSize: UInt32, dataType: UInt32)? {
         var input = SMCKeyData()
         var output = SMCKeyData()
 
@@ -114,7 +182,7 @@ final class SMCService {
 
         input.key = fourCC(key)
         input.data8 = Self.cmdReadKey
-        input.keyInfo.dataSize = IOByteCount(dataSize)
+        input.keyInfo.dataSize = dataSize
 
         guard call(input: &input, output: &output) else { return nil }
 
@@ -151,29 +219,67 @@ final class SMCService {
 
         switch typeStr {
         case "flt ":
-            // Float32 (big-endian from SMC)
+            // Float32 — little-endian on Apple Silicon, big-endian on Intel
             guard bytes.count >= 4 else { return nil }
-            let bits = UInt32(bytes[0]) << 24 | UInt32(bytes[1]) << 16
-                     | UInt32(bytes[2]) << 8  | UInt32(bytes[3])
-            value = Double(Float(bitPattern: bits))
+            // Try little-endian first (Apple Silicon)
+            let bitsLE = UInt32(bytes[0]) | UInt32(bytes[1]) << 8
+                       | UInt32(bytes[2]) << 16 | UInt32(bytes[3]) << 24
+            let tempLE = Double(Float(bitPattern: bitsLE))
+            if tempLE > 0 && tempLE < 150 {
+                value = tempLE
+            } else {
+                // Fallback: big-endian (Intel)
+                let bitsBE = UInt32(bytes[0]) << 24 | UInt32(bytes[1]) << 16
+                           | UInt32(bytes[2]) << 8  | UInt32(bytes[3])
+                value = Double(Float(bitPattern: bitsBE))
+            }
+
+        case "ioft":
+            // IOKit fixed-point 16.16 (little-endian UInt32)
+            guard bytes.count >= 4 else { return nil }
+            let raw = UInt32(bytes[0]) | UInt32(bytes[1]) << 8
+                    | UInt32(bytes[2]) << 16 | UInt32(bytes[3]) << 24
+            value = Double(raw) / 65536.0
 
         case "sp78":
-            // Signed fixed-point 7.8
+            // Signed fixed-point 7.8 (big-endian)
             guard bytes.count >= 2 else { return nil }
             let raw = Int16(bytes[0]) << 8 | Int16(bytes[1])
             value = Double(raw) / 256.0
 
         case "sp87":
-            // Signed fixed-point 8.7
+            // Signed fixed-point 8.7 (big-endian)
             guard bytes.count >= 2 else { return nil }
             let raw = Int16(bytes[0]) << 8 | Int16(bytes[1])
             value = Double(raw) / 128.0
 
-        default:
-            // Fallback: try sp78
+        case "ui8 ":
+            // Unsigned 8-bit integer — raw value is degrees Celsius
+            guard bytes.count >= 1 else { return nil }
+            value = Double(bytes[0])
+
+        case "ui16":
+            // Unsigned 16-bit — encoded as 1/100 Kelvin (big-endian), used by Apple Silicon battery sensors
             guard bytes.count >= 2 else { return nil }
-            let raw = Int16(bytes[0]) << 8 | Int16(bytes[1])
-            value = Double(raw) / 256.0
+            let rawBE = UInt16(bytes[0]) << 8 | UInt16(bytes[1])
+            let celsiusBE = Double(rawBE) / 100.0 - 273.15
+            if celsiusBE > 0 && celsiusBE < 150 {
+                value = celsiusBE
+            } else {
+                // Try little-endian
+                let rawLE = UInt16(bytes[0]) | UInt16(bytes[1]) << 8
+                let celsiusLE = Double(rawLE) / 100.0 - 273.15
+                value = celsiusLE
+            }
+
+        case "si16":
+            // Signed 16-bit — encoded as 1/100 Kelvin (big-endian)
+            guard bytes.count >= 2 else { return nil }
+            let rawBE = Int16(bytes[0]) << 8 | Int16(bytes[1])
+            value = Double(rawBE) / 100.0 - 273.15
+
+        default:
+            return nil
         }
 
         // Sanity check: valid temperature range
